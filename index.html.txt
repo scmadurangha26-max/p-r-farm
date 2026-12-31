@@ -1,0 +1,255 @@
+
+==============================================================================
+FILE: app.py
+==============================================================================
+
+from flask import Flask, render_template, request, redirect, url_for, session, flash
+import sqlite3
+from pathlib import Path
+from urllib.parse import quote
+
+app = Flask(__name__)
+app.secret_key = "CHANGE_THIS_TO_A_LONG_RANDOM_SECRET"
+DB = Path(__file__).with_name("farm.db")
+WHATSAPP = "94766042807"
+
+def connect():
+    con = sqlite3.connect(DB)
+    con.row_factory = sqlite3.Row
+    return con
+
+def init_db():
+    with connect() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS plants(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL, name_si TEXT DEFAULT '', name_ta TEXT DEFAULT '',
+            price REAL NOT NULL, category TEXT DEFAULT 'Plants',
+            description TEXT DEFAULT '', image TEXT DEFAULT '', stock INTEGER DEFAULT 0
+        )""")
+        con.execute("""CREATE TABLE IF NOT EXISTS orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, customer TEXT NOT NULL,
+            phone TEXT NOT NULL, address TEXT NOT NULL, items TEXT NOT NULL,
+            total REAL NOT NULL, status TEXT DEFAULT 'Pending',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )""")
+        if con.execute("SELECT COUNT(*) FROM plants").fetchone()[0] == 0:
+            demo = [
+                ("Mango Plant", "අඹ පැළය", "மாமரக் கன்று", 450, "Fruit Plants", "Healthy grafted mango plant.", "", 20),
+                ("Coconut Plant", "පොල් පැළය", "தென்னை கன்று", 350, "Fruit Plants", "Strong coconut seedling.", "", 30),
+                ("Rose Plant", "රෝස පැළය", "ரோஜா செடி", 250, "Flowering Plants", "Beautiful flowering rose plant.", "", 15),
+            ]
+            con.executemany("INSERT INTO plants(name,name_si,name_ta,price,category,description,image,stock) VALUES(?,?,?,?,?,?,?,?)", demo)
+
+@app.route("/")
+def home():
+    language = request.args.get("lang", session.get("lang", "en"))
+    session["lang"] = language
+    q = request.args.get("q", "").strip()
+    category = request.args.get("category", "")
+    sql = "SELECT * FROM plants WHERE (name LIKE ? OR name_si LIKE ? OR name_ta LIKE ?)"
+    args = [f"%{q}%"] * 3
+    if category:
+        sql += " AND category=?"
+        args.append(category)
+    sql += " ORDER BY id DESC"
+    with connect() as con:
+        plants = con.execute(sql, args).fetchall()
+        categories = [r[0] for r in con.execute("SELECT DISTINCT category FROM plants ORDER BY category")]
+    return render_template("index.html", plants=plants, categories=categories, lang=language, q=q, category=category)
+
+@app.post("/add-to-cart/<int:plant_id>")
+def add_to_cart(plant_id):
+    qty = max(1, int(request.form.get("quantity", 1)))
+    cart = session.get("cart", {})
+    cart[str(plant_id)] = cart.get(str(plant_id), 0) + qty
+    session["cart"] = cart
+    flash("Added to cart.")
+    return redirect(url_for("home", lang=session.get("lang", "en")))
+
+@app.route("/cart", methods=["GET", "POST"])
+def cart():
+    cart_data = session.get("cart", {})
+    plants = []
+    total = 0
+    with connect() as con:
+        for pid, qty in cart_data.items():
+            p = con.execute("SELECT * FROM plants WHERE id=?", (pid,)).fetchone()
+            if p:
+                subtotal = p["price"] * qty
+                plants.append({"plant": p, "qty": qty, "subtotal": subtotal})
+                total += subtotal
+    if request.method == "POST":
+        customer = request.form["customer"].strip()
+        phone = request.form["phone"].strip()
+        address = request.form["address"].strip()
+        if not plants:
+            flash("Your cart is empty.")
+            return redirect(url_for("cart"))
+        if not customer or not phone or not address:
+            flash("Please complete all customer details.")
+            return redirect(url_for("cart"))
+        lines = [f'{x["plant"]["name"]} x {x["qty"]} = Rs. {x["subtotal"]:.2f}' for x in plants]
+        order_text = " | ".join(lines)
+        with connect() as con:
+            for item in plants:
+                current = con.execute("SELECT stock FROM plants WHERE id=?", (item["plant"]["id"],)).fetchone()
+                if current is None or current["stock"] < item["qty"]:
+                    flash(f'Not enough stock for {item["plant"]["name"]}.')
+                    return redirect(url_for("cart"))
+            con.execute("INSERT INTO orders(customer,phone,address,items,total) VALUES(?,?,?,?,?)",
+                        (customer, phone, address, order_text, total))
+            for item in plants:
+                con.execute("UPDATE plants SET stock=stock-? WHERE id=?", (item["qty"], item["plant"]["id"]))
+        message = f"Hello P&R Farm! New order\\nName: {customer}\\nPhone: {phone}\\nAddress: {address}\\n{order_text}\\nTotal: Rs. {total:.2f}"
+        session["cart"] = {}
+        return redirect("https://wa.me/" + WHATSAPP + "?text=" + quote(message))
+    return render_template("cart.html", items=plants, total=total)
+
+@app.route("/admin", methods=["GET", "POST"])
+def admin():
+    # Demo login. Replace with secure authentication before public deployment.
+    if request.method == "POST" and request.form.get("password") == "prfarm-demo":
+        session["admin"] = True
+    if not session.get("admin"):
+        return render_template("admin_login.html")
+    with connect() as con:
+        plants = con.execute("SELECT * FROM plants ORDER BY id DESC").fetchall()
+        orders = con.execute("SELECT * FROM orders ORDER BY id DESC").fetchall()
+    return render_template("admin.html", plants=plants, orders=orders)
+
+@app.post("/admin/add")
+def admin_add():
+    if not session.get("admin"):
+        return redirect(url_for("admin"))
+    data = [request.form.get(k, "").strip() for k in ("name","name_si","name_ta","category","description","image")]
+    price = float(request.form.get("price", 0))
+    stock = int(request.form.get("stock", 0))
+    with connect() as con:
+        con.execute("INSERT INTO plants(name,name_si,name_ta,category,description,image,price,stock) VALUES(?,?,?,?,?,?,?,?)",
+                    (data[0],data[1],data[2],data[3],data[4],data[5],price,stock))
+    return redirect(url_for("admin"))
+
+@app.post("/admin/delete/<int:plant_id>")
+def admin_delete(plant_id):
+    if not session.get("admin"):
+        return redirect(url_for("admin"))
+    with connect() as con:
+        con.execute("DELETE FROM plants WHERE id=?", (plant_id,))
+    return redirect(url_for("admin"))
+
+@app.post("/admin/status/<int:order_id>")
+def update_status(order_id):
+    if not session.get("admin"):
+        return redirect(url_for("admin"))
+    with connect() as con:
+        con.execute("UPDATE orders SET status=? WHERE id=?", (request.form["status"], order_id))
+    return redirect(url_for("admin"))
+
+@app.get("/admin/logout")
+def logout():
+    session.pop("admin", None)
+    return redirect(url_for("home"))
+
+if __name__ == "__main__":
+    init_db()
+    app.run(debug=True)
+
+
+==============================================================================
+FILE: templates/index.html
+==============================================================================
+
+<!doctype html>
+<html lang="{{ lang }}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>P&R Farm | Plant Nursery</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"></head>
+<body>
+<header><a class="brand" href="/">🌱 P&R Farm</a><nav>
+<a href="/?lang=en">English</a><a href="/?lang=si">සිංහල</a><a href="/?lang=ta">தமிழ்</a><a href="/cart">🛒 Cart</a><a href="/admin">Admin</a>
+</nav></header>
+<section class="hero"><h1>{% if lang=='si' %}ඔබේ ගෙවත්තට හොඳම පැළ{% elif lang=='ta' %}உங்கள் தோட்டத்திற்கான சிறந்த செடிகள்{% else %}Grow Something Beautiful{% endif %}</h1>
+<p>P&R Farm — Quality plants from Kalmunai, Sri Lanka.</p></section>
+<main>
+<form class="search" method="get"><input type="hidden" name="lang" value="{{ lang }}"><input name="q" value="{{ q }}" placeholder="Search plants...">
+<select name="category"><option value="">All categories</option>{% for c in categories %}<option {% if c==category %}selected{% endif %}>{{ c }}</option>{% endfor %}</select><button>Search</button></form>
+{% with messages=get_flashed_messages() %}{% for m in messages %}<p class="notice">{{ m }}</p>{% endfor %}{% endwith %}
+<div class="cards">{% for p in plants %}<article class="plant">
+{% if p.image %}<img src="{{ p.image }}" alt="{{ p.name }}">{% else %}<div class="placeholder">🌿</div>{% endif %}
+<div class="pad"><small>{{ p.category }}</small><h2>{% if lang=='si' and p.name_si %}{{ p.name_si }}{% elif lang=='ta' and p.name_ta %}{{ p.name_ta }}{% else %}{{ p.name }}{% endif %}</h2>
+<p>{{ p.description }}</p><b>Rs. {{ '%.2f'|format(p.price) }}</b><p>Available: {{ p.stock }}</p>
+<form method="post" action="{{ url_for('add_to_cart',plant_id=p.id) }}"><input type="number" name="quantity" min="1" max="{{ p.stock if p.stock>0 else 1 }}" value="1"><button {% if p.stock<=0 %}disabled{% endif %}>Add to cart</button></form></div></article>{% else %}<p>No plants found.</p>{% endfor %}</div>
+</main><footer>© {{ 2026 }} P&R Farm · Kalmunai, Sri Lanka</footer></body></html>
+
+
+==============================================================================
+FILE: templates/cart.html
+==============================================================================
+
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Your Cart | P&R Farm</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"></head><body>
+<header><a class="brand" href="/">🌱 P&R Farm</a><nav><a href="/">Continue shopping</a></nav></header><main><h1>Your shopping cart</h1>
+{% if items %}<table><tr><th>Plant</th><th>Qty</th><th>Subtotal</th></tr>{% for x in items %}<tr><td>{{ x.plant.name }}</td><td>{{ x.qty }}</td><td>Rs. {{ '%.2f'|format(x.subtotal) }}</td></tr>{% endfor %}</table><h2>Total: Rs. {{ '%.2f'|format(total) }}</h2>
+<h2>Customer details</h2><form method="post" class="checkout"><input name="customer" placeholder="Full name" required><input name="phone" placeholder="Phone number" required><textarea name="address" placeholder="Delivery address" required></textarea><button>Place order via WhatsApp</button></form>
+{% else %}<p>Your cart is empty. <a href="/">Browse plants</a>.</p>{% endif %}</main></body></html>
+
+
+==============================================================================
+FILE: templates/admin_login.html
+==============================================================================
+
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin Login</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"></head><body><main class="login"><h1>P&R Farm Admin</h1><form method="post"><input type="password" name="password" placeholder="Demo password" required><button>Login</button></form><p>Demo password: prfarm-demo</p><a href="/">Back to shop</a></main></body></html>
+
+
+==============================================================================
+FILE: templates/admin.html
+==============================================================================
+
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Admin Dashboard</title><link rel="stylesheet" href="{{ url_for('static',filename='style.css') }}"></head><body><header><a class="brand" href="/">P&R Farm Admin</a><nav><a href="/admin/logout">Logout</a></nav></header><main><h1>Dashboard</h1><h2>Add a plant</h2>
+<form class="adminform" method="post" action="/admin/add">
+<input name="name" placeholder="Plant name (English)" required><input name="name_si" placeholder="Sinhala name"><input name="name_ta" placeholder="Tamil name"><input name="category" placeholder="Category" value="Plants"><input name="price" type="number" step="0.01" min="0" placeholder="Price" required><input name="stock" type="number" min="0" placeholder="Stock" required><input name="image" placeholder="Image URL (optional)"><textarea name="description" placeholder="Description"></textarea><button>Add plant</button></form>
+<h2>Plants</h2><table><tr><th>Name</th><th>Price</th><th>Stock</th><th>Action</th></tr>{% for p in plants %}<tr><td>{{ p.name }}</td><td>{{ p.price }}</td><td>{{ p.stock }}</td><td><form method="post" action="/admin/delete/{{ p.id }}"><button class="danger">Delete</button></form></td></tr>{% endfor %}</table>
+<h2>Orders</h2><table><tr><th>ID</th><th>Customer</th><th>Phone</th><th>Items</th><th>Total</th><th>Status</th></tr>{% for o in orders %}<tr><td>{{ o.id }}</td><td>{{ o.customer }}</td><td>{{ o.phone }}</td><td>{{ o.items }}</td><td>{{ o.total }}</td><td><form method="post" action="/admin/status/{{ o.id }}"><select name="status">{% for s in ['Pending','Confirmed','Preparing','Delivered','Cancelled'] %}<option {% if o.status==s %}selected{% endif %}>{{ s }}</option>{% endfor %}</select><button>Update</button></form></td></tr>{% endfor %}</table></main></body></html>
+
+
+==============================================================================
+FILE: static/style.css
+==============================================================================
+
+*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;background:#f5f7f1;color:#233126}header{background:#174d35;color:white;padding:16px 6%;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap}header a{color:white;text-decoration:none;margin-right:16px}.brand{font-size:24px;font-weight:bold}.hero{text-align:center;padding:64px 16px;background:linear-gradient(120deg,#dcefdc,#f4f5d9)}.hero h1{font-size:clamp(30px,5vw,52px);margin:0 0 12px}main{max-width:1100px;margin:32px auto;padding:0 18px}.search,.checkout,.adminform{display:flex;gap:10px;flex-wrap:wrap;margin:20px 0}.search input{flex:2}.search select{flex:1}input,select,textarea{padding:12px;border:1px solid #bdc9bd;border-radius:7px;font:inherit}button{background:#247448;color:white;border:0;border-radius:7px;padding:12px 17px;cursor:pointer;font-weight:bold}button:disabled{opacity:.5;cursor:not-allowed}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:22px}.plant{background:white;border-radius:12px;overflow:hidden;box-shadow:0 4px 16px #193b1915}.plant img,.placeholder{width:100%;height:190px;object-fit:cover}.placeholder{display:grid;place-items:center;background:#e0efdf;font-size:65px}.pad{padding:18px}.pad h2{margin:8px 0}.pad input{width:70px;margin-right:8px}.notice{background:#e3f2df;padding:12px;border-radius:8px}footer{text-align:center;padding:30px;color:#657265}table{width:100%;border-collapse:collapse;background:white;margin:16px 0}td,th{padding:11px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}th{background:#e4eee2}.checkout{flex-direction:column;max-width:500px}.adminform input{flex:1 1 220px}.adminform textarea{flex-basis:100%;min-height:70px}.danger{background:#a93232}.login{max-width:420px;text-align:center;background:white;padding:30px;border-radius:12px}.login input{width:100%;margin:10px 0}@media(max-width:600px){header{align-items:flex-start}nav{line-height:2}.search>*{width:100%}table{font-size:13px;display:block;overflow-x:auto}}
+
+
+==============================================================================
+FILE: requirements.txt
+==============================================================================
+
+Flask>=3.0,<4.0
+
+
+==============================================================================
+FILE: README.txt
+==============================================================================
+
+P&R FARM - PYTHON FLASK WEBSITE
+
+1. Install Python 3.
+2. Open Command Prompt in this folder.
+3. Create a virtual environment (recommended):
+   python -m venv venv
+   Windows: venv\Scripts\activate
+   Mac/Linux: source venv/bin/activate
+4. Install dependencies:
+   pip install -r requirements.txt
+5. Run:
+   python app.py
+6. Open http://127.0.0.1:5000
+
+Admin:
+   http://127.0.0.1:5000/admin
+   Demo password: prfarm-demo
+
+IMPORTANT:
+- This is a learning/demo version. Do not publish it as-is for real customer orders.
+- Change app.secret_key and replace the demo admin password with proper authentication.
+- Use HTTPS, server-side validation, backups, secure admin accounts and a production WSGI server before launch.
+- The SQLite database farm.db is created automatically.
+- WhatsApp business number is configured in app.py as 94766042807.
+- Replace sample plants, prices, descriptions and image URLs with your actual products.
